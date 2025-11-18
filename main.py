@@ -16,7 +16,17 @@ import reconPhaseTieTvWeightedBatch
 import genFourierWeights
 import tieOtf
 from skimage import img_as_float
-import cv2
+import argparse
+# Prefer tifffile for saving TIFFs; fall back to imageio if not available.
+try:
+    import tifffile as tiff
+    write_tiff = tiff.imwrite
+except Exception:
+    try:
+        import imageio
+        write_tiff = imageio.imwrite
+    except Exception:
+        write_tiff = None
 
 # Initialize lists to store the minimum standard deviations and in-focus filenames
 min_std = []
@@ -25,9 +35,17 @@ infoc_filename = []
 # Get directory to folder with images
 #path = "/Users/fwaharte/Documents/Analysis/Density mapping/QPI_Matlab/Data/SHE4_20072023_water"
 #path ="/Users/feldaher/Documents/SwainLab/Density mapping/data_yeast/SHE4_20072023_water"
-path = "/Users/fwaharte/Documents/Analysis/Density_mapping/QPI_Matlab/Data/Msn2_220923/"
-path="/home/jupyter-francois/data/density_smallset"
+path = "/Users/fwaharte/Documents/Analysis/Density_mapping/TIE_analysis/small_dataset/"
 
+# Command line arguments
+parser = argparse.ArgumentParser(description='Run TIE reconstruction on z-stacks')
+parser.add_argument('--z-stack', '-z', type=int, default=5, help='Number of images per z-stack (default: 5)')
+parser.add_argument('--z-step', '-s', type=float, default=0.25, help='Distance between z images in micrometers (default: 0.25 µm)')
+args = parser.parse_args()
+
+z_stack = args.z_stack  # Number of images per stack (from CLI)
+# convert micrometers to meters
+z_step_m = args.z_step * 1e-6
 
 if not os.path.exists(path):
     print("Path not found")
@@ -40,16 +58,15 @@ files.sort()
 
 print("first file: ", files[0])
 
-z_stack = 5  # Number of images per stack
-number_timepoints = len(files) // z_stack  # Number of timepoints in folder
-
+# Number of timepoints in folder
+number_timepoints = len(files) // z_stack
 
 # TIE QPI
-z_step = 1  # Corresponding to 500 nm between images in z-stack
+# z_step_m is provided by CLI (in meters)
 
 # Physical parameters
 
-data= {'nu': 512e-9, 'mag': 60, 'px': 108.3e-9, 'NA': 1.2}
+data= {'nu': 512e-9, 'mag': 60, 'px': 108.3e-9, 'NA': 1.4}
 # wavelength in meters, magnification, pixel size in meters, numerical aperture
 
 # wave number (by definiton)
@@ -58,8 +75,9 @@ data['k'] = 2 * np.pi / data['nu']
 data['fmax'] = 1 / (2 * max(data['px'] / data['mag'], data['nu'] / (2 * data['NA'])))
 # distance between images 500 nm
 # distance to most out of focus image 1500 nm
-data['dzNear']= 0.5e-6
-data['dzFar']= 1.5e-6
+# initialize dz values; will be updated per-stack based on available offsets
+data['dzNear']= z_step_m
+data['dzFar']= 2 * z_step_m
 # correction value for the singularity at the origin
 data['sval']= 1
 # number of iterations
@@ -77,11 +95,14 @@ maxIntensity = (2 ** bitsize) - 1
 
 
 # Initialize list to store image filenames
-images = np.empty((z_stack, number_timepoints, 1200, 1200), dtype=np.uint16)
+# infer image shape from the first image file
+first_img = plt.imread(os.path.join(path, files[0]))
+img_shape = first_img.shape
+images = np.empty((z_stack, number_timepoints, img_shape[0], img_shape[1]), dtype=np.uint16)
 
 
-os.makedirs('results_python', exist_ok=True)
 resdir = os.path.join(path, 'results_python')
+os.makedirs(resdir, exist_ok=True)
 
 for n in range(number_timepoints):
     print('-------------------------------------------------------')
@@ -93,33 +114,53 @@ for n in range(number_timepoints):
     for q in range(z_stack):
         i = n * z_stack + q
         # Read the image file
-        images[q, n,:,:] = plt.imread(os.path.join(path, files[i]))
+        images[q, n, :, :] = plt.imread(os.path.join(path, files[i]))
         print(n, i)
 
 
     # Load images for analysis
 
-    Im4=images[0, n,:,:]
-    Im5=images[1,n,:,:]
-    I0=images[2,n,:,:]
-    Im7=images[ 3,n,:,:]
-    Im8=images[4,n,:,:]
+    # Define center index and available offsets
+    center_idx = z_stack // 2
+
+    # Choose I0 (in-focus). For even z_stack we pick the right-center index.
+    I0 = images[center_idx, n, :, :]
+
+    # Determine nearest and farthest symmetric offsets available around center
+    max_offset = min(center_idx, z_stack - 1 - center_idx)
+    if max_offset < 1:
+        raise ValueError(f"z-stack too small ({z_stack}) to compute axial derivatives")
+
+    near_offset = 1
+    far_offset = max(2, max_offset) if max_offset >= 2 else max_offset
+
+    # Image indices used
+    im_minus_near = images[center_idx - near_offset, n, :, :]
+    im_plus_near = images[center_idx + near_offset, n, :, :]
+
+    im_minus_far = images[center_idx - far_offset, n, :, :]
+    im_plus_far = images[center_idx + far_offset, n, :, :]
 
     print('::: Data is loaded!')
 
 
-    Im8 = img_as_float(Im8)
-    Im7 = img_as_float(Im7)
-    Im4 = img_as_float(Im4)
-    Im5 = img_as_float(Im5)
+    im_plus_far = img_as_float(im_plus_far)
+    im_plus_near = img_as_float(im_plus_near)
+    im_minus_far = img_as_float(im_minus_far)
+    im_minus_near = img_as_float(im_minus_near)
     I0 = img_as_float(I0)
 
-    y2 = (Im8 - Im4) / I0
-    y1 = (Im7 - Im5) / I0
+    # axial derivatives (symmetric differences around center)
+    y2 = (im_plus_far - im_minus_far) / I0
+    y1 = (im_plus_near - im_minus_near) / I0
 
     # observations indicate which axial derivative is closest and most distant
     data['bNear'] = y1
     data['bFar'] = y2
+
+    # compute dz values used by the reconstruction (half-distance from center to the pair)
+    data['dzNear'] = near_offset * z_step_m
+    data['dzFar'] = far_offset * z_step_m
 
     # data dimensions
     data['dims'] = data['bNear'].shape
@@ -149,7 +190,9 @@ for n in range(number_timepoints):
         # Adjust dynamic range for saved images
         FinalImage = np.uint16((phi + abs(minRadian)) * maxIntensity / (maxRadian - minRadian))
 
-        cv2.imwrite(os.path.join(resdir, f'Tie_{n:03d}_{minRadian}_{maxRadian}.tif'), FinalImage)
+        if write_tiff is None:
+            raise ImportError("No TIFF writer available. Install 'tifffile' or 'imageio'.")
+        write_tiff(os.path.join(resdir, f'Tie_{n:03d}_{minRadian}_{maxRadian}.tif'), FinalImage)
 
 
 
